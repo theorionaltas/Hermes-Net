@@ -1,6 +1,7 @@
 //! Unified error体系 (`HermesError`) and result alias for `hermes-core`.
 
 use hermes_guard::GuardError;
+use hermes_transport::TransportError;
 use thiserror::Error;
 
 /// Unified error type across the Hermes-Net core runtime.
@@ -38,13 +39,17 @@ pub enum HermesError {
     #[error("crypto error: {0}")]
     CryptoError(String),
 
-    /// Transport I/O or driver error.
+    /// Transport I/O or driver error from `hermes-transport`.
     #[error("transport error: {0}")]
-    TransportError(String),
+    Transport(#[from] TransportError),
 
     /// Handshake negotiation failed or timed out.
     #[error("handshake failed: {0}")]
     HandshakeFailed(String),
+
+    /// Operation timed out waiting for handshake or inbound packet.
+    #[error("operation timed out")]
+    Timeout,
 
     /// Internal runtime channel closed unexpectedly.
     #[error("internal channel closed")]

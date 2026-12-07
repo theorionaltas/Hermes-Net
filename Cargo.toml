@@ -48,6 +48,7 @@ hermes-guard.workspace = true
 hermes-transport.workspace = true
 
 [dev-dependencies]
+async-trait.workspace = true
 bytes.workspace = true
 rand.workspace = true
 tokio.workspace = true

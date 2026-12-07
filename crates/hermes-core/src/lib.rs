@@ -10,4 +10,4 @@ pub use packet::{
     DTYPE_INT8, FLAG_COMPRESSED, FLAG_CRITICAL_CONTROL, FLAG_HANDSHAKE, HERMES_MAGIC,
     PACKET_HEADER_SIZE,
 };
-pub use port::HermesPort;
+pub use port::{HermesPort, HermesPortConfig, HermesPortStatsSnapshot};

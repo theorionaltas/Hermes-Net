@@ -9,6 +9,7 @@ description = "Transport hardware abstraction and async UDP driver for Hermes-Ne
 [dependencies]
 async-trait.workspace = true
 bytes.workspace = true
+rand.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
