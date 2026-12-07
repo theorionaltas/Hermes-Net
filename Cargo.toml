@@ -1,0 +1,53 @@
+[workspace]
+members = [
+    "crates/hermes-core",
+    "crates/hermes-guard",
+    "crates/hermes-transport",
+    "crates/hermes-py",
+]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+authors = ["Hermes-Net Contributors"]
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+bytes = "1.6"
+tokio = { version = "1.38", features = ["full"] }
+async-trait = "0.1"
+thiserror = "1.0"
+tracing = "0.1"
+tracing-subscriber = "0.3"
+
+# 密码学生态库选用现代纯 Rust 经受实战检验的实现
+ed25519-dalek = { version = "2.1", features = ["rand_core"] }
+x25519-dalek = { version = "2.0", features = ["static_secrets"] }
+chacha20poly1305 = "0.10"
+hkdf = "0.12"
+sha2 = "0.10"
+rand = "0.8"
+
+# Workspace internal crates
+hermes-core = { path = "crates/hermes-core" }
+hermes-guard = { path = "crates/hermes-guard" }
+hermes-transport = { path = "crates/hermes-transport" }
+
+[package]
+name = "hermes-net"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "A lightweight, hot-pluggable semantic networking stack in Rust for distributed multi-agent systems and edge intelligence."
+
+[dependencies]
+hermes-core.workspace = true
+hermes-guard.workspace = true
+hermes-transport.workspace = true
+
+[dev-dependencies]
+bytes.workspace = true
+rand.workspace = true
+tokio.workspace = true

@@ -1,0 +1,14 @@
+[package]
+name = "hermes-transport"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Transport hardware abstraction and async UDP driver for Hermes-Net."
+
+[dependencies]
+async-trait.workspace = true
+bytes.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true

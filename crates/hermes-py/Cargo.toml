@@ -1,0 +1,10 @@
+[package]
+name = "hermes-py"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "PyO3 zero-copy Python bindings for Hermes-Net."
+
+[dependencies]
+hermes-core.workspace = true
