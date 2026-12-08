@@ -54,5 +54,10 @@ hermes-transport.workspace = true
 [dev-dependencies]
 async-trait.workspace = true
 bytes.workspace = true
+criterion = { version = "0.5", features = ["async_tokio"] }
 rand.workspace = true
 tokio.workspace = true
+
+[[bench]]
+name = "latency_throughput"
+harness = false
