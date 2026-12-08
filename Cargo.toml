@@ -29,6 +29,10 @@ hkdf = "0.12"
 sha2 = "0.10"
 rand = "0.8"
 
+# Python FFI 零拷贝绑定生态
+pyo3 = { version = "0.22", features = ["abi3-py39"] }
+numpy = "0.22"
+
 # Workspace internal crates
 hermes-core = { path = "crates/hermes-core" }
 hermes-guard = { path = "crates/hermes-guard" }

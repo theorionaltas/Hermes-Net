@@ -6,5 +6,20 @@ authors.workspace = true
 license.workspace = true
 description = "PyO3 zero-copy Python bindings for Hermes-Net."
 
+[lib]
+name = "hermes_net"
+crate-type = ["cdylib"]
+
+[features]
+default = []
+extension-module = ["pyo3/extension-module"]
+
 [dependencies]
+bytes.workspace = true
 hermes-core.workspace = true
+numpy.workspace = true
+pyo3.workspace = true
+tokio.workspace = true
+
+[build-dependencies]
+pyo3-build-config = "0.22"

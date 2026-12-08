@@ -169,12 +169,127 @@ pub struct HermesPort {
     node_id: [u8; 32],
     task_id: u32,
     local_addr: String,
-    seq_counter: AtomicU64,
+    seq_counter: Arc<AtomicU64>,
     cmd_tx: mpsc::Sender<RuntimeCommand>,
     inbound_rx: mpsc::Receiver<SemanticPacket>,
     ready_rx: watch::Receiver<bool>,
     stats: Arc<HermesPortStats>,
     driver_handle: JoinHandle<()>,
+}
+
+/// Cloneable, lock-free outbound and control handle for a [`HermesPort`].
+///
+/// Allows concurrent sending and readiness/telemetry checks without locking the receiver side.
+#[derive(Clone)]
+pub struct HermesSender {
+    node_id: [u8; 32],
+    task_id: u32,
+    local_addr: String,
+    seq_counter: Arc<AtomicU64>,
+    cmd_tx: mpsc::Sender<RuntimeCommand>,
+    ready_rx: watch::Receiver<bool>,
+    stats: Arc<HermesPortStats>,
+}
+
+impl HermesSender {
+    /// Returns this port's 32-byte Ed25519 Node ID.
+    pub fn node_id(&self) -> [u8; 32] {
+        self.node_id
+    }
+
+    /// Returns the semantic task domain identifier for this port.
+    pub fn task_id(&self) -> u32 {
+        self.task_id
+    }
+
+    /// Returns the local bound transport address string.
+    pub fn local_addr(&self) -> &str {
+        &self.local_addr
+    }
+
+    /// Dynamically connects or switches this port to `peer_addr`.
+    pub async fn connect(&self, peer_addr: impl Into<String>) -> HermesResult<()> {
+        self.cmd_tx
+            .send(RuntimeCommand::ConnectPeer(peer_addr.into()))
+            .await
+            .map_err(|_| HermesError::ChannelClosed)
+    }
+
+    /// Returns `true` if a forward-secret authenticated session is currently established.
+    pub fn is_ready(&self) -> bool {
+        *self.ready_rx.borrow()
+    }
+
+    /// Waits up to `timeout` for the background authenticated handshake to reach `Established`.
+    pub async fn wait_ready(&self, timeout: Duration) -> HermesResult<()> {
+        let mut rx = self.ready_rx.clone();
+        if *rx.borrow() {
+            return Ok(());
+        }
+        tokio::time::timeout(timeout, async {
+            while !*rx.borrow() {
+                if rx.changed().await.is_err() {
+                    return Err(HermesError::ChannelClosed);
+                }
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|_| HermesError::Timeout)?
+    }
+
+    /// Returns a snapshot of runtime packet and security interception counters.
+    pub fn stats(&self) -> HermesPortStatsSnapshot {
+        self.stats.snapshot()
+    }
+
+    /// Enqueues a continuous latent tensor for AEAD-encrypted transmission.
+    pub async fn send_latent(
+        &self,
+        shape: [u16; 4],
+        dtype: u8,
+        tensor_data: Bytes,
+    ) -> HermesResult<()> {
+        SemanticPayload::dtype_width(dtype)?;
+        self.send_payload(SemanticPayload::LatentTensor {
+            dims: shape,
+            dtype,
+            raw_bytes: tensor_data,
+        })
+        .await
+    }
+
+    /// Enqueues a discrete semantic token sequence for AEAD-encrypted transmission.
+    pub async fn send_tokens(&self, tokens: Vec<u32>) -> HermesResult<()> {
+        self.send_payload(SemanticPayload::DiscreteTokens(tokens))
+            .await
+    }
+
+    /// Enqueues raw binary payload bytes for AEAD-encrypted transmission.
+    pub async fn send_raw(&self, raw: Bytes) -> HermesResult<()> {
+        self.send_payload(SemanticPayload::RawBytes(raw)).await
+    }
+
+    async fn send_payload(&self, payload: SemanticPayload) -> HermesResult<()> {
+        let seq = self.seq_counter.fetch_add(1, Ordering::SeqCst);
+        let packet = SemanticPacket {
+            header: PacketHeader {
+                magic: HERMES_MAGIC,
+                version: CURRENT_VERSION,
+                flags: 0,
+                task_id: self.task_id,
+                sequence_id: seq,
+                timestamp_ms: now_ms(),
+                source_node: self.node_id,
+            },
+            payload,
+        };
+
+        self.cmd_tx
+            .send(RuntimeCommand::SendPacket(packet))
+            .await
+            .map_err(|_| HermesError::ChannelClosed)
+    }
 }
 
 impl Drop for HermesPort {
@@ -225,13 +340,26 @@ impl HermesPort {
             node_id,
             task_id,
             local_addr,
-            seq_counter: AtomicU64::new(1),
+            seq_counter: Arc::new(AtomicU64::new(1)),
             cmd_tx,
             inbound_rx,
             ready_rx,
             stats,
             driver_handle,
         })
+    }
+
+    /// Creates a cloneable [`HermesSender`] handle sharing this port's outbound channel and state.
+    pub fn sender(&self) -> HermesSender {
+        HermesSender {
+            node_id: self.node_id,
+            task_id: self.task_id,
+            local_addr: self.local_addr.clone(),
+            seq_counter: Arc::clone(&self.seq_counter),
+            cmd_tx: self.cmd_tx.clone(),
+            ready_rx: self.ready_rx.clone(),
+            stats: Arc::clone(&self.stats),
+        }
     }
 
     /// Returns this port's 32-byte Ed25519 Node ID.
