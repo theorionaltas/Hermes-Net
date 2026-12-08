@@ -22,3 +22,8 @@ wheels/
 # IDE files
 .idea/
 .vscode/
+
+# Local-only future roadmap, private drafts, and downloaded paper PDFs (never pushed to GitHub)
+docs/internal/
+.licenses/
+

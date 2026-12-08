@@ -35,8 +35,13 @@ hermes-net/
 ├── tests/
 │   ├── crypto_pipeline_test.rs       # End-to-end AEAD, tamper, and 1,000-packet replay stress tests
 │   └── integration_loopback_test.rs  # Live UDP loopback, MITM injection, hot-reconnect & lossy WAN tests
-└── benches/
-    └── latency_throughput.rs   # Criterion benchmarks for 1x128 FP32 crypto & UDP loopback RTT
+├── benches/
+│   └── latency_throughput.rs   # Criterion benchmarks for 1x128 FP32 crypto & UDP loopback RTT
+├── docs/
+│   ├── v0.1.0-plan.md          # Current release (`v0.1.0`) architecture plan & acceptance baseline
+│   └── papers/                 # Frontier semantic communication paper reading notes
+├── LICENSE-MIT
+└── LICENSE-APACHE
 ```
 
 Dependency DAG is strictly acyclic:
@@ -191,6 +196,18 @@ cargo bench --bench latency_throughput
 
 ---
 
+## Documentation & Research Notes
+
+- **Current Release Plan & Baseline**: [docs/v0.1.0-plan.md](docs/v0.1.0-plan.md)
+- **Semantic Communication Literature Notes**: [docs/papers/README.md](docs/papers/README.md) — paper-by-paper engineering reading notes covering goal-oriented multi-agent networking (*GoAgentNet*), multi-agent knowledge alignment (*DeKAP*), proactive importance-ordered UEP (*ISFR*), Age of Incorrect Semantics (*AoIS*), and SemCom security (*JNCA 2025 Survey*).
+
+---
+
 ## License
 
-Dual-licensed under either **MIT** or **Apache-2.0** at your option.
+Dual-licensed under either of the following, at your option:
+
+- **MIT License** ([LICENSE-MIT](LICENSE-MIT))
+- **Apache License, Version 2.0** ([LICENSE-APACHE](LICENSE-APACHE))
+
+This dual-licensing model follows the standard Rust ecosystem convention, combining Apache-2.0's explicit patent grant with MIT's permissive compatibility.
