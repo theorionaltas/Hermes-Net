@@ -4,6 +4,7 @@ use hkdf::Hkdf;
 use rand::rngs::OsRng;
 use sha2::Sha256;
 use x25519_dalek::{EphemeralSecret, PublicKey};
+use zeroize::Zeroize;
 
 use crate::error::{GuardError, GuardResult};
 use crate::identity::{NodeIdentity, PUBLIC_KEY_LEN, SIGNATURE_LEN};
@@ -20,10 +21,21 @@ const HKDF_RECV_INFO: &[u8] = b"hermes-recv-key";
 pub const HANDSHAKE_MSG_LEN: usize = 32 + 8 + 1 + SIGNATURE_LEN;
 
 /// Directional ChaCha20-Poly1305 session keys derived from an X25519 handshake.
+///
+/// Raw symmetric key bytes are automatically zeroized from memory on [`Drop`].
 #[derive(Clone, PartialEq, Eq)]
 pub struct SessionKeys {
+    /// 256-bit symmetric AEAD key used for encrypting outbound packets to this peer.
     pub send_key: [u8; 32],
+    /// 256-bit symmetric AEAD key used for decrypting inbound packets from this peer.
     pub recv_key: [u8; 32],
+}
+
+impl Drop for SessionKeys {
+    fn drop(&mut self) {
+        self.send_key.zeroize();
+        self.recv_key.zeroize();
+    }
 }
 
 impl std::fmt::Debug for SessionKeys {
@@ -35,6 +47,7 @@ impl std::fmt::Debug for SessionKeys {
 /// Ephemeral X25519 key exchange state providing Perfect Forward Secrecy (PFS).
 pub struct HandshakeSession {
     secret: EphemeralSecret,
+    /// Ephemeral 32-byte X25519 public key advertised to the peer during handshake.
     pub public_key: PublicKey,
 }
 
@@ -118,9 +131,13 @@ impl HandshakeSession {
 /// Authenticated handshake key-share message signed by the sender's Ed25519 identity.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SignedHandshakeMessage {
+    /// Sender's ephemeral 32-byte X25519 public key for this session.
     pub ephemeral_pubkey: [u8; 32],
+    /// Handshake creation timestamp in UNIX milliseconds (bound under the signature).
     pub timestamp_ms: u64,
+    /// Advisory role hint indicating whether the sender initiated the dial.
     pub is_initiator: bool,
+    /// 64-byte Ed25519 signature covering the domain-separated handshake transcript.
     pub signature: [u8; SIGNATURE_LEN],
 }
 

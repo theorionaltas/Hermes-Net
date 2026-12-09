@@ -1,7 +1,11 @@
-//! Zero-copy NumPy & PyTorch contiguous memory slice conversions for `hermes-py`.
+//! Zero-copy NumPy & PyTorch contiguous memory slice conversions + online FP16/QINT8
+//! quantization support for `hermes-py`.
 
 use bytes::Bytes;
-use hermes_core::{SemanticPayload, DTYPE_FP32, DTYPE_INT8};
+use hermes_core::{
+    dequantize_fp16_to_fp32, dequantize_qint8_to_fp32, quantize_fp32_to_fp16,
+    quantize_fp32_to_qint8, SemanticPayload, DTYPE_FP16, DTYPE_FP32, DTYPE_INT8, DTYPE_QINT8_SYM,
+};
 use numpy::ndarray::IxDyn;
 use numpy::{PyArrayDyn, PyArrayMethods, PyReadonlyArrayDyn, PyUntypedArrayMethods};
 use pyo3::exceptions::{PyTypeError, PyValueError};
@@ -41,11 +45,15 @@ pub fn unpack_shape(dims: [u16; 4]) -> Vec<usize> {
 }
 
 /// Extracts a contiguous `FP32` memory slice from either a NumPy `ndarray` or a duck-typed
-/// PyTorch `Tensor` (via `.detach().cpu().numpy()`), avoiding intermediate element serialization.
-pub fn py_tensor_to_latent(tensor: &Bound<'_, PyAny>) -> PyResult<([u16; 4], u8, Bytes)> {
+/// PyTorch `Tensor` (via `.detach().cpu().numpy()`), optionally applying online `fp16` or
+/// symmetric `int8` quantization.
+pub fn py_tensor_to_latent(
+    tensor: &Bound<'_, PyAny>,
+    quantize: Option<&str>,
+) -> PyResult<([u16; 4], u8, Bytes)> {
     // Fast path: direct NumPy float32 ndarray view
     if let Ok(array) = tensor.extract::<PyReadonlyArrayDyn<'_, f32>>() {
-        return readonly_f32_array_to_latent(array);
+        return readonly_f32_array_to_latent(array, quantize);
     }
 
     // PyTorch Tensor compatibility path: detach().cpu().numpy() without requiring torch dependency
@@ -55,7 +63,7 @@ pub fn py_tensor_to_latent(tensor: &Bound<'_, PyAny>) -> PyResult<([u16; 4], u8,
             .call_method0("cpu")?
             .call_method0("numpy")?;
         if let Ok(array) = np_obj.extract::<PyReadonlyArrayDyn<'_, f32>>() {
-            return readonly_f32_array_to_latent(array);
+            return readonly_f32_array_to_latent(array, quantize);
         }
     }
 
@@ -66,6 +74,7 @@ pub fn py_tensor_to_latent(tensor: &Bound<'_, PyAny>) -> PyResult<([u16; 4], u8,
 
 fn readonly_f32_array_to_latent(
     array: PyReadonlyArrayDyn<'_, f32>,
+    quantize: Option<&str>,
 ) -> PyResult<([u16; 4], u8, Bytes)> {
     let dims = pack_shape(array.shape())?;
     let slice = array.as_slice().map_err(|_| {
@@ -75,20 +84,35 @@ fn readonly_f32_array_to_latent(
     })?;
 
     // SAFETY: `slice` is a valid, immutable C-contiguous `[f32]` buffer backed by Python memory.
-    // Reinterpreting `&[f32]` as `&[u8]` is always alignment-safe (`align_of::<u8>() == 1`).
-    let raw_slice =
-        unsafe { std::slice::from_raw_parts(slice.as_ptr().cast::<u8>(), std::mem::size_of_val(slice)) };
+    let raw_slice = unsafe {
+        std::slice::from_raw_parts(slice.as_ptr().cast::<u8>(), std::mem::size_of_val(slice))
+    };
 
-    // Copy once into an owned `Bytes` buffer so the GIL can be released immediately while Rust
-    // encrypts and transmits asynchronously without aliasing Python-managed memory.
-    Ok((dims, DTYPE_FP32, Bytes::copy_from_slice(raw_slice)))
+    match quantize {
+        None | Some("fp32") => Ok((dims, DTYPE_FP32, Bytes::copy_from_slice(raw_slice))),
+        Some("fp16") => {
+            let bytes = quantize_fp32_to_fp16(raw_slice)
+                .map_err(|e| PyValueError::new_err(e.to_string()))?;
+            Ok((dims, DTYPE_FP16, bytes))
+        }
+        Some("int8") | Some("qint8") => {
+            let bytes = quantize_fp32_to_qint8(raw_slice)
+                .map_err(|e| PyValueError::new_err(e.to_string()))?;
+            Ok((dims, DTYPE_QINT8_SYM, bytes))
+        }
+        Some(other) => Err(PyValueError::new_err(format!(
+            "unsupported quantize mode '{other}'; expected None, 'fp32', 'fp16', or 'int8'"
+        ))),
+    }
 }
 
 /// Converts a decoded [`SemanticPayload`] into a Python object:
-/// - `LatentTensor(FP32)` -> `numpy.ndarray[float32]` with direct buffer copy (no `Vec<f32>` intermediate)
-/// - `LatentTensor(INT8)` -> `numpy.ndarray[int8]`
-/// - `DiscreteTokens`     -> `list[int]`
-/// - `RawBytes`           -> `bytes`
+/// - `LatentTensor(FP32)`  -> `numpy.ndarray[float32]` (direct buffer copy)
+/// - `LatentTensor(FP16)`  -> auto-dequantized `numpy.ndarray[float32]`
+/// - `LatentTensor(QINT8)` -> auto-dequantized `numpy.ndarray[float32]`
+/// - `LatentTensor(INT8)`  -> `numpy.ndarray[int8]`
+/// - `DiscreteTokens`      -> `list[int]`
+/// - `RawBytes`            -> `bytes`
 pub fn payload_to_py<'py>(py: Python<'py>, payload: SemanticPayload) -> PyResult<Bound<'py, PyAny>> {
     match payload {
         SemanticPayload::LatentTensor {
@@ -103,31 +127,16 @@ pub fn payload_to_py<'py>(py: Python<'py>, payload: SemanticPayload) -> PyResult
                 .ok_or_else(|| PyValueError::new_err("tensor shape element count overflow"))?;
 
             match dtype {
-                DTYPE_FP32 => {
-                    let expected_bytes = numel.checked_mul(4).ok_or_else(|| {
-                        PyValueError::new_err("FP32 tensor byte length overflow")
-                    })?;
-                    if raw_bytes.len() != expected_bytes {
-                        return Err(PyValueError::new_err(format!(
-                            "FP32 tensor length mismatch for shape {shape:?}: expected {expected_bytes} bytes, got {}",
-                            raw_bytes.len()
-                        )));
-                    }
-
-                    let arr = PyArrayDyn::<f32>::zeros_bound(py, IxDyn(&shape), false);
-                    // SAFETY: `arr` is freshly allocated, exclusively owned, and C-contiguous (`is_fortran = false`).
-                    // Byte-wise copy into the aligned `f32` buffer avoids any intermediate `Vec<f32>`.
-                    unsafe {
-                        let dst = arr.as_slice_mut().map_err(|e| {
-                            PyValueError::new_err(format!("failed accessing NumPy buffer: {e}"))
-                        })?;
-                        std::ptr::copy_nonoverlapping(
-                            raw_bytes.as_ptr(),
-                            dst.as_mut_ptr().cast::<u8>(),
-                            raw_bytes.len(),
-                        );
-                    }
-                    Ok(arr.into_any())
+                DTYPE_FP32 => fp32_bytes_to_numpy(py, &shape, numel, &raw_bytes),
+                DTYPE_FP16 => {
+                    let fp32 = dequantize_fp16_to_fp32(&raw_bytes)
+                        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+                    fp32_bytes_to_numpy(py, &shape, numel, &fp32)
+                }
+                DTYPE_QINT8_SYM => {
+                    let fp32 = dequantize_qint8_to_fp32(&raw_bytes)
+                        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+                    fp32_bytes_to_numpy(py, &shape, numel, &fp32)
                 }
                 DTYPE_INT8 => {
                     if raw_bytes.len() != numel {
@@ -157,6 +166,37 @@ pub fn payload_to_py<'py>(py: Python<'py>, payload: SemanticPayload) -> PyResult
         SemanticPayload::DiscreteTokens(tokens) => Ok(tokens.into_py(py).into_bound(py)),
         SemanticPayload::RawBytes(raw) => Ok(PyBytes::new_bound(py, &raw).into_any()),
     }
+}
+
+fn fp32_bytes_to_numpy<'py>(
+    py: Python<'py>,
+    shape: &[usize],
+    numel: usize,
+    raw_bytes: &[u8],
+) -> PyResult<Bound<'py, PyAny>> {
+    let expected_bytes = numel
+        .checked_mul(4)
+        .ok_or_else(|| PyValueError::new_err("FP32 tensor byte length overflow"))?;
+    if raw_bytes.len() != expected_bytes {
+        return Err(PyValueError::new_err(format!(
+            "FP32 tensor length mismatch for shape {shape:?}: expected {expected_bytes} bytes, got {}",
+            raw_bytes.len()
+        )));
+    }
+
+    let arr = PyArrayDyn::<f32>::zeros_bound(py, IxDyn(shape), false);
+    // SAFETY: `arr` is freshly allocated, exclusively owned, and C-contiguous (`is_fortran = false`).
+    unsafe {
+        let dst = arr
+            .as_slice_mut()
+            .map_err(|e| PyValueError::new_err(format!("failed accessing NumPy buffer: {e}")))?;
+        std::ptr::copy_nonoverlapping(
+            raw_bytes.as_ptr(),
+            dst.as_mut_ptr().cast::<u8>(),
+            raw_bytes.len(),
+        );
+    }
+    Ok(arr.into_any())
 }
 
 #[cfg(test)]

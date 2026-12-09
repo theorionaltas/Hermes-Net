@@ -8,10 +8,15 @@ members = [
 resolver = "2"
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 authors = ["Hermes-Net Contributors"]
 license = "MIT OR Apache-2.0"
+repository = "https://github.com/theorionaltas/Hermes-Net"
+homepage = "https://github.com/theorionaltas/Hermes-Net"
+readme = "README.md"
+keywords = ["semantic-networking", "multi-agent", "aead", "udp", "edge-ai"]
+categories = ["network-programming", "cryptography", "asynchronous"]
 
 [workspace.dependencies]
 bytes = "1.6"
@@ -20,6 +25,8 @@ async-trait = "0.1"
 thiserror = "1.0"
 tracing = "0.1"
 tracing-subscriber = "0.3"
+lz4_flex = "0.11"
+half = "2.7"
 
 # 密码学生态库选用现代纯 Rust 经受实战检验的实现
 ed25519-dalek = { version = "2.1", features = ["rand_core"] }
@@ -28,15 +35,16 @@ chacha20poly1305 = "0.10"
 hkdf = "0.12"
 sha2 = "0.10"
 rand = "0.8"
+zeroize = "1.8"
 
 # Python FFI 零拷贝绑定生态
 pyo3 = { version = "0.22", features = ["abi3-py39"] }
 numpy = "0.22"
 
-# Workspace internal crates
-hermes-core = { path = "crates/hermes-core" }
-hermes-guard = { path = "crates/hermes-guard" }
-hermes-transport = { path = "crates/hermes-transport" }
+# Workspace internal crates (version pinned for crates.io publishing readiness)
+hermes-core = { version = "0.2.0", path = "crates/hermes-core" }
+hermes-guard = { version = "0.2.0", path = "crates/hermes-guard" }
+hermes-transport = { version = "0.2.0", path = "crates/hermes-transport" }
 
 [package]
 name = "hermes-net"
@@ -44,6 +52,11 @@ version.workspace = true
 edition.workspace = true
 authors.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
 description = "A lightweight, hot-pluggable semantic networking stack in Rust for distributed multi-agent systems and edge intelligence."
 
 [dependencies]

@@ -27,13 +27,19 @@ pub enum GuardError {
 
     /// Packet sequence number was detected as a replay or outside the sliding window.
     #[error("replay detected for sequence {seq}")]
-    ReplayDetected { seq: u64 },
+    ReplayDetected {
+        /// Monotonic packet sequence number that failed replay validation.
+        seq: u64,
+    },
 
     /// Packet timestamp exceeded the allowed clock drift bound.
     #[error("time drift exceeded: packet={timestamp_ms}ms, now={current_time_ms}ms, max_drift={max_drift_ms}ms")]
     TimeDriftExceeded {
+        /// Sender timestamp carried in the packet header (UNIX milliseconds).
         timestamp_ms: u64,
+        /// Receiver local clock timestamp at validation time (UNIX milliseconds).
         current_time_ms: u64,
+        /// Maximum allowed absolute clock skew in milliseconds.
         max_drift_ms: u64,
     },
 

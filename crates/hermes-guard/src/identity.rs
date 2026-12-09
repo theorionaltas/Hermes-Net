@@ -20,7 +20,9 @@ pub const SIGNATURE_LEN: usize = 64;
 /// The 32-byte verifying key serves directly as the node's globally unique `node_id`.
 #[derive(Clone)]
 pub struct NodeIdentity {
+    /// Long-term Ed25519 signing (private) key used to authenticate handshake key shares.
     pub signing_key: SigningKey,
+    /// Corresponding Ed25519 verifying (public) key serving as the 32-byte global Node ID.
     pub verifying_key: VerifyingKey,
 }
 

@@ -1,4 +1,4 @@
-//! Unified error体系 (`HermesError`) and result alias for `hermes-core`.
+//! Unified error hierarchy (`HermesError`) and result alias for `hermes-core`.
 
 use hermes_guard::GuardError;
 use hermes_transport::TransportError;
@@ -7,9 +7,14 @@ use thiserror::Error;
 /// Unified error type across the Hermes-Net core runtime.
 #[derive(Debug, Error)]
 pub enum HermesError {
-    /// Magic header mismatch (expected `0x484E` / `"HN"`).
+    /// Magic header mismatch (expected `0x484E` / ASCII `"HN"`).
     #[error("invalid packet magic: expected 0x{expected:04X}, got 0x{actual:04X}")]
-    InvalidMagic { expected: u16, actual: u16 },
+    InvalidMagic {
+        /// Expected protocol magic constant (`0x484E`).
+        expected: u16,
+        /// Observed magic bytes decoded from the wire.
+        actual: u16,
+    },
 
     /// Unsupported protocol version.
     #[error("unsupported protocol version: {0}")]
@@ -17,17 +22,22 @@ pub enum HermesError {
 
     /// Input buffer shorter than required to parse a packet or field.
     #[error("buffer too short: expected at least {expected} bytes, got {actual}")]
-    BufferTooShort { expected: usize, actual: usize },
+    BufferTooShort {
+        /// Minimum required length in bytes.
+        expected: usize,
+        /// Actual length of the provided slice in bytes.
+        actual: usize,
+    },
 
     /// Unknown payload discriminant byte.
     #[error("invalid payload tag: {0}")]
     InvalidPayloadTag(u8),
 
-    /// Unknown tensor dtype code (must be 0=FP32, 1=FP16, 2=INT8).
+    /// Unknown tensor dtype code (must be `0`=FP32, `1`=FP16, `2`=INT8, `3`=QINT8_SYM).
     #[error("invalid tensor dtype: {0}")]
     InvalidDtype(u8),
 
-    /// Malformed packet structure or trailing/truncated payload bytes.
+    /// Malformed packet structure, length mismatch, or safety-cap violation.
     #[error("malformed packet: {0}")]
     MalformedPacket(String),
 
@@ -47,7 +57,7 @@ pub enum HermesError {
     #[error("handshake failed: {0}")]
     HandshakeFailed(String),
 
-    /// Operation timed out waiting for handshake or inbound packet.
+    /// Operation timed out waiting for handshake completion or an inbound packet.
     #[error("operation timed out")]
     Timeout,
 

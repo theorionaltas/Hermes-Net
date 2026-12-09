@@ -9,8 +9,8 @@
 use std::marker::PhantomData;
 
 use bytes::{BufMut, Bytes, BytesMut};
-use chacha20poly1305::aead::{Aead, Payload};
-use chacha20poly1305::{ChaCha20Poly1305, KeyInit, Nonce};
+use chacha20poly1305::aead::AeadInPlace;
+use chacha20poly1305::{ChaCha20Poly1305, KeyInit, Nonce, Tag};
 
 use crate::error::{GuardError, GuardResult};
 
@@ -61,9 +61,13 @@ pub fn cipher_from_key(key: &[u8; 32]) -> ChaCha20Poly1305 {
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GuardedPacket<State> {
+    /// Fixed 56-byte plaintext wire header authenticated as AEAD Additional Authenticated Data (AAD).
     pub header_bytes: Vec<u8>,
+    /// 12-byte ChaCha20-Poly1305 nonce derived from `sequence_id` (populated in [`Encrypted`] state).
     pub nonce: [u8; NONCE_LEN],
+    /// 16-byte Poly1305 authentication tag (populated in [`Encrypted`] state).
     pub tag: [u8; TAG_LEN],
+    /// Plaintext payload in [`Plain`] state, or raw ciphertext bytes in [`Encrypted`] state.
     pub body: Bytes,
     _marker: PhantomData<State>,
 }
@@ -80,8 +84,9 @@ impl GuardedPacket<Plain> {
         }
     }
 
-    /// Encrypts the plaintext payload with ChaCha20-Poly1305 using `header_bytes` as AAD,
-    /// transitioning the typestate from [`Plain`] to [`Encrypted`].
+    /// Encrypts the plaintext payload in-place with ChaCha20-Poly1305 using `header_bytes` as AAD,
+    /// transitioning the typestate from [`Plain`] to [`Encrypted`] with detached Poly1305 tag
+    /// generation (avoiding append-and-truncate buffer copies).
     pub fn encrypt(
         self,
         cipher: &ChaCha20Poly1305,
@@ -90,40 +95,64 @@ impl GuardedPacket<Plain> {
         let nonce_bytes = make_nonce(nonce_u64);
         let nonce = Nonce::from_slice(&nonce_bytes);
 
-        let mut sealed = cipher
-            .encrypt(
-                nonce,
-                Payload {
-                    msg: &self.body,
-                    aad: &self.header_bytes,
-                },
-            )
+        let mut ct = self.body.to_vec();
+        let tag_raw = cipher
+            .encrypt_in_place_detached(nonce, &self.header_bytes, &mut ct)
             .map_err(|e| GuardError::CryptoError(e.to_string()))?;
 
-        if sealed.len() < TAG_LEN {
-            return Err(GuardError::CryptoError(
-                "AEAD output shorter than Poly1305 tag".to_string(),
-            ));
-        }
-
-        let ct_len = sealed.len() - TAG_LEN;
         let mut tag = [0u8; TAG_LEN];
-        tag.copy_from_slice(&sealed[ct_len..]);
-        sealed.truncate(ct_len);
+        tag.copy_from_slice(&tag_raw);
 
         Ok(GuardedPacket {
             header_bytes: self.header_bytes,
             nonce: nonce_bytes,
             tag,
-            body: Bytes::from(sealed),
+            body: Bytes::from(ct),
             _marker: PhantomData,
         })
+    }
+
+    /// Fast-path single-allocation seal: encrypts in-place directly into the exact Section 3.1
+    /// wire layout (`header (56B) || nonce (12B) || tag (16B) || ciphertext`), eliminating the
+    /// intermediate ciphertext allocation otherwise required before [`GuardedPacket::to_wire_bytes`].
+    pub fn encrypt_to_wire(
+        self,
+        cipher: &ChaCha20Poly1305,
+        nonce_u64: u64,
+    ) -> GuardResult<Bytes> {
+        if self.header_bytes.len() != WIRE_HEADER_LEN {
+            return Err(GuardError::InvalidFrame(format!(
+                "expected {WIRE_HEADER_LEN}-byte header, got {}",
+                self.header_bytes.len()
+            )));
+        }
+
+        let nonce_bytes = make_nonce(nonce_u64);
+        let nonce = Nonce::from_slice(&nonce_bytes);
+
+        let total = MIN_ENCRYPTED_WIRE_LEN + self.body.len();
+        let mut wire = BytesMut::with_capacity(total);
+        wire.put_slice(&self.header_bytes);
+        wire.put_slice(&nonce_bytes);
+        wire.put_slice(&[0u8; TAG_LEN]); // placeholder for detached Poly1305 tag
+        wire.put_slice(&self.body);
+
+        let tag_raw = cipher
+            .encrypt_in_place_detached(
+                nonce,
+                &self.header_bytes,
+                &mut wire[MIN_ENCRYPTED_WIRE_LEN..],
+            )
+            .map_err(|e| GuardError::CryptoError(e.to_string()))?;
+        wire[WIRE_HEADER_LEN + NONCE_LEN..MIN_ENCRYPTED_WIRE_LEN].copy_from_slice(&tag_raw);
+
+        Ok(wire.freeze())
     }
 }
 
 impl GuardedPacket<Encrypted> {
-    /// Authenticates and decrypts the ciphertext + Poly1305 tag using `header_bytes` as AAD,
-    /// transitioning the typestate from [`Encrypted`] to [`Plain`].
+    /// Authenticates and decrypts the ciphertext + detached Poly1305 tag in-place using
+    /// `header_bytes` as AAD, transitioning the typestate from [`Encrypted`] to [`Plain`].
     pub fn decrypt(
         self,
         cipher: &ChaCha20Poly1305,
@@ -136,19 +165,11 @@ impl GuardedPacket<Encrypted> {
             ));
         }
         let nonce = Nonce::from_slice(&self.nonce);
+        let tag = Tag::from_slice(&self.tag);
 
-        let mut combined = Vec::with_capacity(self.body.len() + TAG_LEN);
-        combined.extend_from_slice(&self.body);
-        combined.extend_from_slice(&self.tag);
-
-        let plaintext = cipher
-            .decrypt(
-                nonce,
-                Payload {
-                    msg: &combined,
-                    aad: &self.header_bytes,
-                },
-            )
+        let mut plaintext = self.body.to_vec();
+        cipher
+            .decrypt_in_place_detached(nonce, &self.header_bytes, &mut plaintext, tag)
             .map_err(|e| GuardError::CryptoError(e.to_string()))?;
 
         Ok(GuardedPacket {

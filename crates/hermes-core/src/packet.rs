@@ -13,12 +13,14 @@ pub const CURRENT_VERSION: u8 = 1;
 /// Compact big-endian wire size of [`PacketHeader`] in bytes.
 pub const PACKET_HEADER_SIZE: usize = WIRE_HEADER_LEN;
 
-/// Control flag bit 0: payload compression enabled.
+/// Control flag bit 0: payload LZ4 compression enabled.
 pub const FLAG_COMPRESSED: u8 = 1 << 0;
-/// Control flag bit 1: critical control frame.
+/// Control flag bit 1: critical control frame (enforces complete delivery).
 pub const FLAG_CRITICAL_CONTROL: u8 = 1 << 1;
 /// Control flag bit 2: cryptographic handshake frame.
 pub const FLAG_HANDSHAKE: u8 = 1 << 2;
+/// Control flag bit 3: fragmented semantic message carrying a 16-byte `FragmentHeader`.
+pub const FLAG_FRAGMENTED: u8 = 1 << 3;
 
 /// Tensor data type: 32-bit IEEE 754 floating point (`FP32`).
 pub const DTYPE_FP32: u8 = 0;
@@ -26,6 +28,11 @@ pub const DTYPE_FP32: u8 = 0;
 pub const DTYPE_FP16: u8 = 1;
 /// Tensor data type: 8-bit signed integer (`INT8`).
 pub const DTYPE_INT8: u8 = 2;
+/// Tensor data type: symmetric per-tensor quantized INT8 (`4B LE f32 scale || N i8`).
+pub const DTYPE_QINT8_SYM: u8 = 3;
+
+/// Upper bound on decompressed payload size (16 MiB) to prevent decompression-bomb DoS.
+pub const MAX_DECOMPRESSED_PAYLOAD_LEN: usize = 16 * 1024 * 1024;
 
 const PAYLOAD_TAG_LATENT_TENSOR: u8 = 0;
 const PAYLOAD_TAG_DISCRETE_TOKENS: u8 = 1;
@@ -35,12 +42,19 @@ const PAYLOAD_TAG_RAW_BYTES: u8 = 2;
 #[repr(C)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PacketHeader {
+    /// Protocol magic identifier (`0x484E` / ASCII `"HN"`).
     pub magic: u16,
+    /// Wire protocol version (`1`).
     pub version: u8,
+    /// Control bitmask (`FLAG_COMPRESSED`, `FLAG_CRITICAL_CONTROL`, `FLAG_HANDSHAKE`, `FLAG_FRAGMENTED`).
     pub flags: u8,
+    /// Semantic task domain identifier used for routing and Pub/Sub filtering.
     pub task_id: u32,
+    /// Per-peer monotonic sequence number serving as AEAD nonce input and replay counter.
     pub sequence_id: u64,
+    /// Sender UNIX timestamp in milliseconds used for clock-drift validation.
     pub timestamp_ms: u64,
+    /// Sender's 32-byte Ed25519 public key (globally unique Node ID).
     pub source_node: [u8; 32],
 }
 
@@ -122,6 +136,18 @@ impl PacketHeader {
     pub fn is_handshake(&self) -> bool {
         (self.flags & FLAG_HANDSHAKE) != 0
     }
+
+    /// Returns `true` if the payload LZ4 compression flag (bit 0) is set.
+    #[inline]
+    pub fn is_compressed(&self) -> bool {
+        (self.flags & FLAG_COMPRESSED) != 0
+    }
+
+    /// Returns `true` if the fragmentation flag (bit 3) is set.
+    #[inline]
+    pub fn is_fragmented(&self) -> bool {
+        (self.flags & FLAG_FRAGMENTED) != 0
+    }
 }
 
 /// Dynamic semantic payload carried inside a [`SemanticPacket`].
@@ -129,8 +155,11 @@ impl PacketHeader {
 pub enum SemanticPayload {
     /// Continuous latent feature tensor: up to 4 dimensions, contiguous raw bytes.
     LatentTensor {
+        /// Packed tensor shape (1–4 axes; unused trailing axes are `0`).
         dims: [u16; 4],
-        dtype: u8, // 0: FP32, 1: FP16, 2: INT8
+        /// Element representation code (`DTYPE_FP32`, `DTYPE_FP16`, `DTYPE_INT8`, or `DTYPE_QINT8_SYM`).
+        dtype: u8,
+        /// Contiguous little-endian tensor bytes (sliced zero-copy on decode).
         raw_bytes: Bytes,
     },
     /// Discrete semantic token sequence.
@@ -145,7 +174,7 @@ impl SemanticPayload {
         match dtype {
             DTYPE_FP32 => Ok(4),
             DTYPE_FP16 => Ok(2),
-            DTYPE_INT8 => Ok(1),
+            DTYPE_INT8 | DTYPE_QINT8_SYM => Ok(1),
             other => Err(HermesError::InvalidDtype(other)),
         }
     }
@@ -309,44 +338,50 @@ impl SemanticPayload {
 /// Complete dynamic semantic envelope pairing a 56-byte AAD header with a semantic payload.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SemanticPacket {
+    /// 56-byte plaintext header bound into ChaCha20-Poly1305 AEAD as Additional Authenticated Data.
     pub header: PacketHeader,
+    /// Dynamic semantic payload (latent tensor, discrete tokens, or raw binary bytes).
     pub payload: SemanticPayload,
 }
 
 impl SemanticPacket {
-    /// Serializes and encrypts this packet into a typestate [`GuardedPacket<Encrypted>`].
-    pub fn seal(&self, cipher: &ChaCha20Poly1305) -> HermesResult<GuardedPacket<Encrypted>> {
-        let header_bytes = self.header.to_bytes().to_vec();
-        let payload_bytes = self.payload.encode()?;
-        let plain = GuardedPacket::new(header_bytes, payload_bytes);
-        Ok(plain.encrypt(cipher, self.header.sequence_id)?)
-    }
-
-    /// Serializes, encrypts, and formats this packet directly into Section 3.1 wire bytes.
-    pub fn seal_to_wire(&self, cipher: &ChaCha20Poly1305) -> HermesResult<Bytes> {
-        let encrypted = self.seal(cipher)?;
-        Ok(encrypted.to_wire_bytes()?)
-    }
-
-    /// Decrypts and decodes a [`GuardedPacket<Encrypted>`] back into a [`SemanticPacket`].
-    pub fn open(
-        encrypted: GuardedPacket<Encrypted>,
+    /// Seals an arbitrary encoded body (e.g., payload or fragment chunk) with `header` as AAD.
+    ///
+    /// If `header.flags & FLAG_COMPRESSED != 0`, applies LZ4 block compression and automatically
+    /// falls back to uncompressed (clearing `FLAG_COMPRESSED` in AAD) if compression does not
+    /// strictly shrink the payload.
+    pub fn seal_body(
+        header: &PacketHeader,
+        body: Bytes,
         cipher: &ChaCha20Poly1305,
-    ) -> HermesResult<Self> {
-        let header = PacketHeader::from_bytes(&encrypted.header_bytes)?;
-        let plain = encrypted.decrypt(cipher, header.sequence_id)?;
-        let payload = SemanticPayload::decode(plain.body)?;
-        Ok(Self { header, payload })
+    ) -> HermesResult<GuardedPacket<Encrypted>> {
+        let (effective_header, body_to_encrypt) = prepare_compressed_body(header, body);
+        let header_bytes = effective_header.to_bytes().to_vec();
+        let plain = GuardedPacket::new(header_bytes, body_to_encrypt);
+        Ok(plain.encrypt(cipher, effective_header.sequence_id)?)
     }
 
-    /// Parses raw wire bytes, authenticates AEAD first (preventing unauthenticated window
-    /// poisoning), enforces replay & clock-drift checks, and decodes the [`SemanticPacket`].
-    pub fn open_from_wire(
+    /// Single-allocation fast path sealing `body` directly into Section 3.1 wire bytes.
+    pub fn seal_body_to_wire(
+        header: &PacketHeader,
+        body: Bytes,
+        cipher: &ChaCha20Poly1305,
+    ) -> HermesResult<Bytes> {
+        let (effective_header, body_to_encrypt) = prepare_compressed_body(header, body);
+        let header_bytes = effective_header.to_bytes().to_vec();
+        let plain = GuardedPacket::new(header_bytes, body_to_encrypt);
+        Ok(plain.encrypt_to_wire(cipher, effective_header.sequence_id)?)
+    }
+
+    /// Parses raw wire bytes, authenticates AEAD BEFORE updating `replay_filter`, decompresses
+    /// if `FLAG_COMPRESSED` is set (enforcing [`MAX_DECOMPRESSED_PAYLOAD_LEN`]), and returns the
+    /// validated header alongside raw decrypted body bytes.
+    pub fn open_body_from_wire(
         wire: Bytes,
         cipher: &ChaCha20Poly1305,
         replay_filter: &mut ReplayFilter,
         current_time_ms: u64,
-    ) -> HermesResult<Self> {
+    ) -> HermesResult<(PacketHeader, Bytes)> {
         let encrypted = GuardedPacket::<Encrypted>::from_wire_bytes(wire)?;
         let header = PacketHeader::from_bytes(&encrypted.header_bytes)?;
 
@@ -381,9 +416,82 @@ impl SemanticPacket {
             .into());
         }
 
-        let payload = SemanticPayload::decode(plain.body)?;
+        let body = maybe_decompress_body(&header, plain.body)?;
+        Ok((header, body))
+    }
+
+    /// Serializes and encrypts this packet into a typestate [`GuardedPacket<Encrypted>`].
+    pub fn seal(&self, cipher: &ChaCha20Poly1305) -> HermesResult<GuardedPacket<Encrypted>> {
+        let payload_bytes = self.payload.encode()?;
+        Self::seal_body(&self.header, payload_bytes, cipher)
+    }
+
+    /// Serializes, encrypts, and formats this packet directly into Section 3.1 wire bytes
+    /// using the single-allocation in-place AEAD fast path.
+    pub fn seal_to_wire(&self, cipher: &ChaCha20Poly1305) -> HermesResult<Bytes> {
+        let payload_bytes = self.payload.encode()?;
+        Self::seal_body_to_wire(&self.header, payload_bytes, cipher)
+    }
+
+    /// Decrypts and decodes a [`GuardedPacket<Encrypted>`] back into a [`SemanticPacket`].
+    pub fn open(
+        encrypted: GuardedPacket<Encrypted>,
+        cipher: &ChaCha20Poly1305,
+    ) -> HermesResult<Self> {
+        let header = PacketHeader::from_bytes(&encrypted.header_bytes)?;
+        let plain = encrypted.decrypt(cipher, header.sequence_id)?;
+        let body = maybe_decompress_body(&header, plain.body)?;
+        let payload = SemanticPayload::decode(body)?;
         Ok(Self { header, payload })
     }
+
+    /// Parses raw wire bytes, authenticates AEAD first (preventing unauthenticated window
+    /// poisoning), enforces replay & clock-drift checks, and decodes the [`SemanticPacket`].
+    pub fn open_from_wire(
+        wire: Bytes,
+        cipher: &ChaCha20Poly1305,
+        replay_filter: &mut ReplayFilter,
+        current_time_ms: u64,
+    ) -> HermesResult<Self> {
+        let (header, body) =
+            Self::open_body_from_wire(wire, cipher, replay_filter, current_time_ms)?;
+        let payload = SemanticPayload::decode(body)?;
+        Ok(Self { header, payload })
+    }
+}
+
+fn prepare_compressed_body(header: &PacketHeader, body: Bytes) -> (PacketHeader, Bytes) {
+    let mut effective_header = header.clone();
+    if effective_header.is_compressed() {
+        let compressed = lz4_flex::block::compress_prepend_size(&body);
+        if compressed.len() < body.len() {
+            return (effective_header, Bytes::from(compressed));
+        }
+        effective_header.flags &= !FLAG_COMPRESSED;
+    }
+    (effective_header, body)
+}
+
+fn maybe_decompress_body(header: &PacketHeader, body: Bytes) -> HermesResult<Bytes> {
+    if !header.is_compressed() {
+        return Ok(body);
+    }
+    if body.len() < 4 {
+        return Err(HermesError::BufferTooShort {
+            expected: 4,
+            actual: body.len(),
+        });
+    }
+    let expected_uncompressed =
+        u32::from_le_bytes(body[0..4].try_into().expect("4 bytes")) as usize;
+    if expected_uncompressed > MAX_DECOMPRESSED_PAYLOAD_LEN {
+        return Err(HermesError::MalformedPacket(format!(
+            "decompressed size {expected_uncompressed} exceeds safety cap {MAX_DECOMPRESSED_PAYLOAD_LEN}"
+        )));
+    }
+    let decompressed = lz4_flex::block::decompress_size_prepended(&body)
+        .map_err(|e| HermesError::MalformedPacket(format!("LZ4 decompression failed: {e}")))?;
+    Ok(Bytes::from(decompressed))
 }
 
 #[cfg(test)]
@@ -502,5 +610,46 @@ mod tests {
             SemanticPacket::open_from_wire(wire, &cipher, &mut replay, now),
             Err(HermesError::Guard(GuardError::ReplayDetected { seq: 1 }))
         ));
+    }
+
+    #[test]
+    fn lz4_compression_shrinks_sparse_tensors_and_skips_incompressible_noise() {
+        let cipher = cipher_from_key(&[0x33; 32]);
+        let mut replay = ReplayFilter::new(5_000);
+        let now = 1_700_000_000_000u64;
+
+        // 1. Sparse/repetitive tensor compresses strongly with FLAG_COMPRESSED kept set
+        let sparse = vec![0u8; 4096];
+        let sparse_pkt = SemanticPacket {
+            header: PacketHeader::new(FLAG_COMPRESSED, 101, 1, now, [0x11; 32]),
+            payload: SemanticPayload::LatentTensor {
+                dims: [1, 1024, 0, 0],
+                dtype: DTYPE_FP32,
+                raw_bytes: Bytes::from(sparse),
+            },
+        };
+        let wire_sparse = sparse_pkt.seal_to_wire(&cipher).expect("seal sparse");
+        assert!(
+            wire_sparse.len() < 300,
+            "expected strong LZ4 compression, got {} bytes",
+            wire_sparse.len()
+        );
+        assert_ne!(wire_sparse[3] & FLAG_COMPRESSED, 0);
+
+        let opened_sparse =
+            SemanticPacket::open_from_wire(wire_sparse, &cipher, &mut replay, now)
+                .expect("open sparse");
+        assert_eq!(opened_sparse.payload, sparse_pkt.payload);
+
+        // 2. Tiny/incompressible payload auto-clears FLAG_COMPRESSED to avoid expansion
+        let tiny_pkt = SemanticPacket {
+            header: PacketHeader::new(FLAG_COMPRESSED, 101, 2, now, [0x11; 32]),
+            payload: SemanticPayload::RawBytes(Bytes::from_static(b"a1b2c3d4")),
+        };
+        let wire_tiny = tiny_pkt.seal_to_wire(&cipher).expect("seal tiny");
+        assert_eq!(wire_tiny[3] & FLAG_COMPRESSED, 0);
+        let opened_tiny =
+            SemanticPacket::open_from_wire(wire_tiny, &cipher, &mut replay, now).expect("open tiny");
+        assert_eq!(opened_tiny.payload, tiny_pkt.payload);
     }
 }
