@@ -3,8 +3,10 @@
 
 use bytes::Bytes;
 use hermes_core::{
-    dequantize_fp16_to_fp32, dequantize_qint8_to_fp32, quantize_fp32_to_fp16,
-    quantize_fp32_to_qint8, SemanticPayload, DTYPE_FP16, DTYPE_FP32, DTYPE_INT8, DTYPE_QINT8_SYM,
+    dequantize_fp16_to_fp32, dequantize_qint8_to_fp32, expand_prefix_fp16_to_fp32,
+    expand_prefix_fp32, quantize_fp32_to_fp16, quantize_fp32_to_qint8, truncate_prefix_fp16,
+    truncate_prefix_fp32, SemanticPayload, DTYPE_FP16, DTYPE_FP16_PREFIX, DTYPE_FP32,
+    DTYPE_FP32_PREFIX, DTYPE_INT8, DTYPE_QINT8_SYM,
 };
 use numpy::ndarray::IxDyn;
 use numpy::{PyArrayDyn, PyArrayMethods, PyReadonlyArrayDyn, PyUntypedArrayMethods};
@@ -44,16 +46,49 @@ pub fn unpack_shape(dims: [u16; 4]) -> Vec<usize> {
     dims[..rank].iter().map(|&d| d as usize).collect()
 }
 
+/// Extracts a flat `Vec<f32>` from a C-contiguous NumPy `ndarray` or PyTorch `Tensor`
+/// (used by `PySemanticGate` for cosine-drift evaluation).
+pub fn py_tensor_to_f32_vec(tensor: &Bound<'_, PyAny>) -> PyResult<Vec<f32>> {
+    if let Ok(array) = tensor.extract::<PyReadonlyArrayDyn<'_, f32>>() {
+        let slice = array.as_slice().map_err(|_| {
+            PyValueError::new_err(
+                "tensor memory is not C-contiguous; call np.ascontiguousarray(tensor) first",
+            )
+        })?;
+        return Ok(slice.to_vec());
+    }
+
+    if tensor.hasattr("detach")? && tensor.hasattr("cpu")? && tensor.hasattr("numpy")? {
+        let np_obj = tensor
+            .call_method0("detach")?
+            .call_method0("cpu")?
+            .call_method0("numpy")?;
+        if let Ok(array) = np_obj.extract::<PyReadonlyArrayDyn<'_, f32>>() {
+            let slice = array.as_slice().map_err(|_| {
+                PyValueError::new_err(
+                    "tensor memory is not C-contiguous; call tensor.contiguous() first",
+                )
+            })?;
+            return Ok(slice.to_vec());
+        }
+    }
+
+    Err(PyTypeError::new_err(
+        "expected a C-contiguous float32 numpy.ndarray (or torch.Tensor)",
+    ))
+}
+
 /// Extracts a contiguous `FP32` memory slice from either a NumPy `ndarray` or a duck-typed
-/// PyTorch `Tensor` (via `.detach().cpu().numpy()`), optionally applying online `fp16` or
-/// symmetric `int8` quantization.
+/// PyTorch `Tensor` (via `.detach().cpu().numpy()`), optionally applying online `fp16` /
+/// symmetric `int8` quantization and ISFR prefix truncation (`prefix_ratio < 1.0`).
 pub fn py_tensor_to_latent(
     tensor: &Bound<'_, PyAny>,
     quantize: Option<&str>,
+    prefix_ratio: Option<f32>,
 ) -> PyResult<([u16; 4], u8, Bytes)> {
     // Fast path: direct NumPy float32 ndarray view
     if let Ok(array) = tensor.extract::<PyReadonlyArrayDyn<'_, f32>>() {
-        return readonly_f32_array_to_latent(array, quantize);
+        return readonly_f32_array_to_latent(array, quantize, prefix_ratio);
     }
 
     // PyTorch Tensor compatibility path: detach().cpu().numpy() without requiring torch dependency
@@ -63,7 +98,7 @@ pub fn py_tensor_to_latent(
             .call_method0("cpu")?
             .call_method0("numpy")?;
         if let Ok(array) = np_obj.extract::<PyReadonlyArrayDyn<'_, f32>>() {
-            return readonly_f32_array_to_latent(array, quantize);
+            return readonly_f32_array_to_latent(array, quantize, prefix_ratio);
         }
     }
 
@@ -75,6 +110,7 @@ pub fn py_tensor_to_latent(
 fn readonly_f32_array_to_latent(
     array: PyReadonlyArrayDyn<'_, f32>,
     quantize: Option<&str>,
+    prefix_ratio: Option<f32>,
 ) -> PyResult<([u16; 4], u8, Bytes)> {
     let dims = pack_shape(array.shape())?;
     let slice = array.as_slice().map_err(|_| {
@@ -88,19 +124,49 @@ fn readonly_f32_array_to_latent(
         std::slice::from_raw_parts(slice.as_ptr().cast::<u8>(), std::mem::size_of_val(slice))
     };
 
-    match quantize {
-        None | Some("fp32") => Ok((dims, DTYPE_FP32, Bytes::copy_from_slice(raw_slice))),
-        Some("fp16") => {
+    let trunc = prefix_ratio.filter(|&r| r < 1.0);
+
+    match (quantize, trunc) {
+        (None | Some("fp32"), None) => Ok((dims, DTYPE_FP32, Bytes::copy_from_slice(raw_slice))),
+        (None | Some("fp32"), Some(ratio)) => {
+            let bytes = truncate_prefix_fp32(raw_slice, ratio)
+                .map_err(|e| PyValueError::new_err(e.to_string()))?;
+            Ok((dims, DTYPE_FP32_PREFIX, bytes))
+        }
+        (Some("fp16"), None) => {
             let bytes = quantize_fp32_to_fp16(raw_slice)
                 .map_err(|e| PyValueError::new_err(e.to_string()))?;
             Ok((dims, DTYPE_FP16, bytes))
         }
-        Some("int8") | Some("qint8") => {
+        (Some("fp16"), Some(ratio)) => {
+            let bytes = truncate_prefix_fp16(raw_slice, ratio)
+                .map_err(|e| PyValueError::new_err(e.to_string()))?;
+            Ok((dims, DTYPE_FP16_PREFIX, bytes))
+        }
+        (Some("int8") | Some("qint8"), None) => {
             let bytes = quantize_fp32_to_qint8(raw_slice)
                 .map_err(|e| PyValueError::new_err(e.to_string()))?;
             Ok((dims, DTYPE_QINT8_SYM, bytes))
         }
-        Some(other) => Err(PyValueError::new_err(format!(
+        (Some("int8") | Some("qint8"), Some(ratio)) => {
+            // Zero-fill trailing elements before QINT8 so scale focuses strictly on leading prefix
+            // and trailing zeros compress heavily under LZ4.
+            let total_elems = slice.len();
+            if total_elems == 0 {
+                let bytes = quantize_fp32_to_qint8(&[])
+                    .map_err(|e| PyValueError::new_err(e.to_string()))?;
+                return Ok((dims, DTYPE_QINT8_SYM, bytes));
+            }
+            let keep_elems = ((total_elems as f32 * ratio.clamp(0.0, 1.0)).ceil() as usize)
+                .clamp(1, total_elems);
+            let mut masked = vec![0u8; raw_slice.len()];
+            let keep_bytes = (keep_elems * 4).min(raw_slice.len());
+            masked[..keep_bytes].copy_from_slice(&raw_slice[..keep_bytes]);
+            let bytes = quantize_fp32_to_qint8(&masked)
+                .map_err(|e| PyValueError::new_err(e.to_string()))?;
+            Ok((dims, DTYPE_QINT8_SYM, bytes))
+        }
+        (Some(other), _) => Err(PyValueError::new_err(format!(
             "unsupported quantize mode '{other}'; expected None, 'fp32', 'fp16', or 'int8'"
         ))),
     }
@@ -128,8 +194,18 @@ pub fn payload_to_py<'py>(py: Python<'py>, payload: SemanticPayload) -> PyResult
 
             match dtype {
                 DTYPE_FP32 => fp32_bytes_to_numpy(py, &shape, numel, &raw_bytes),
+                DTYPE_FP32_PREFIX => {
+                    let fp32 = expand_prefix_fp32(&raw_bytes, numel)
+                        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+                    fp32_bytes_to_numpy(py, &shape, numel, &fp32)
+                }
                 DTYPE_FP16 => {
                     let fp32 = dequantize_fp16_to_fp32(&raw_bytes)
+                        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+                    fp32_bytes_to_numpy(py, &shape, numel, &fp32)
+                }
+                DTYPE_FP16_PREFIX => {
+                    let fp32 = expand_prefix_fp16_to_fp32(&raw_bytes, numel)
                         .map_err(|e| PyValueError::new_err(e.to_string()))?;
                     fp32_bytes_to_numpy(py, &shape, numel, &fp32)
                 }

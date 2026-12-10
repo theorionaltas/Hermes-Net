@@ -208,12 +208,12 @@ async fn adversarial_tamper_and_replay_100_percent_silently_dropped() {
         assert_eq!(pkt.payload, SemanticPayload::DiscreteTokens(vec![i]));
     }
 
-    // Grab captured encrypted data frames (filter out handshake frames where flags bit 2 == 1)
+    // Grab captured encrypted data frames (filter out handshake bit 2 and telemetry bit 5)
     let data_frames: Vec<Bytes> = captured
         .lock()
         .unwrap()
         .iter()
-        .filter(|f| f.len() >= 84 && (f[3] & (1 << 2)) == 0)
+        .filter(|f| f.len() >= 84 && (f[3] & ((1 << 2) | (1 << 5))) == 0)
         .cloned()
         .collect();
     assert_eq!(data_frames.len(), 10);

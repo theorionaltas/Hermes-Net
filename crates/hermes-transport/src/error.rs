@@ -4,6 +4,7 @@ use thiserror::Error;
 
 /// Errors returned by [`crate::Transport`] implementations.
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum TransportError {
     /// Failed to bind a local network socket.
     #[error("failed to bind transport address '{addr}': {source}")]

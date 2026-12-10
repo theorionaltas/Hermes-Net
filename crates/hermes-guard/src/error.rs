@@ -4,6 +4,7 @@ use thiserror::Error;
 
 /// Unified error type returned by cryptographic, handshake, and replay-defense operations.
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum GuardError {
     /// Failed to parse or validate a cryptographic key.
     #[error("invalid cryptographic key: {0}")]

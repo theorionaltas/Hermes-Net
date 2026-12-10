@@ -8,7 +8,7 @@ members = [
 resolver = "2"
 
 [workspace.package]
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 authors = ["Hermes-Net Contributors"]
 license = "MIT OR Apache-2.0"
@@ -42,9 +42,9 @@ pyo3 = { version = "0.22", features = ["abi3-py39"] }
 numpy = "0.22"
 
 # Workspace internal crates (version pinned for crates.io publishing readiness)
-hermes-core = { version = "0.2.0", path = "crates/hermes-core" }
-hermes-guard = { version = "0.2.0", path = "crates/hermes-guard" }
-hermes-transport = { version = "0.2.0", path = "crates/hermes-transport" }
+hermes-core = { version = "0.3.0", path = "crates/hermes-core" }
+hermes-guard = { version = "0.3.0", path = "crates/hermes-guard" }
+hermes-transport = { version = "0.3.0", path = "crates/hermes-transport" }
 
 [package]
 name = "hermes-net"
@@ -58,6 +58,7 @@ readme.workspace = true
 keywords.workspace = true
 categories.workspace = true
 description = "A lightweight, hot-pluggable semantic networking stack in Rust for distributed multi-agent systems and edge intelligence."
+exclude = ["docs/internal/**", ".licenses/**", ".venv/**", "target/**", "crates/hermes-py/**"]
 
 [dependencies]
 hermes-core.workspace = true

@@ -3,12 +3,16 @@
 //! Encapsulates:
 //! - Multi-peer Ed25519-authenticated X25519/HKDF forward-secret session table (`HashMap<NodeId, PeerSession>`)
 //! - Task-domain semantic Pub/Sub filtering (`subscribe_task` / `unsubscribe_task`)
-//! - Compile-time Typestate ChaCha20-Poly1305 AEAD encryption (`GuardedPacket<Encrypted>`)
+//! - Compile-time Typestate ChaCha20-Poly1305 AEAD encryption (`GuardedPacket<Encrypted>`) across
+//!   data, fragments, FEC parity shards, and link telemetry probes
 //! - Per-peer 64-bit sliding-window replay defense & silent drop of adversarial frames
-//! - Optional LZ4 compression (`FLAG_COMPRESSED`) & MTU-safe fragmentation (`FLAG_FRAGMENTED`)
-//! - ISFR-inspired prefix-ordered partial delivery (`DeliveryPolicy::PrefixPartial`)
+//! - Optional LZ4 compression (`FLAG_COMPRESSED`), MTU-safe fragmentation (`FLAG_FRAGMENTED`),
+//!   pure-Rust GF(2⁸) Prefix UEP-FEC (`FLAG_FEC_PARITY`), and ISFR prefix-partial delivery
+//! - AoIS freshness-first outbound scheduling (`OutboundQueuePolicy::FreshnessLatestPerTask`) and
+//!   encrypted cross-layer link telemetry (`FLAG_TELEMETRY` -> `link_metrics()` / `link_advice()`)
 
 mod driver;
+mod scheduler;
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
@@ -20,15 +24,19 @@ use hermes_transport::{Transport, UdpTransport};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 
+use crate::aois::OutboundQueuePolicy;
 use crate::error::{HermesError, HermesResult};
+use crate::fec::FecConfig;
 use crate::fragment::{DeliveryPolicy, DEFAULT_MAX_FRAGMENT_PAYLOAD};
 use crate::packet::{
     SemanticPacket, SemanticPayload, FLAG_COMPRESSED, FLAG_CRITICAL_CONTROL,
 };
 use crate::port::driver::PortDriver;
+use crate::telemetry::{compute_link_advice, LinkAdvice, LinkMetrics};
 
 /// Public descriptor of an authenticated peer currently connected to a [`HermesPort`].
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct PeerInfo {
     /// Peer's authenticated 32-byte Ed25519 public key (Node ID).
     pub node_id: [u8; 32],
@@ -45,8 +53,33 @@ pub struct SendOptions {
     pub task_id: Option<u32>,
     /// Enable LZ4 payload compression (`FLAG_COMPRESSED`, auto-skipped if incompressible).
     pub compress: bool,
-    /// Mark as critical control frame (`FLAG_CRITICAL_CONTROL`, disables partial delivery).
+    /// Mark as critical control frame (`FLAG_CRITICAL_CONTROL`, disables partial delivery & staleness eviction).
     pub critical: bool,
+}
+
+impl SendOptions {
+    /// Creates default [`SendOptions`].
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Sets an explicit target semantic `task_id` override.
+    pub fn with_task_id(mut self, task_id: u32) -> Self {
+        self.task_id = Some(task_id);
+        self
+    }
+
+    /// Enables or disables LZ4 payload compression for this message.
+    pub fn with_compress(mut self, compress: bool) -> Self {
+        self.compress = compress;
+        self
+    }
+
+    /// Marks this message as a critical control frame.
+    pub fn with_critical(mut self, critical: bool) -> Self {
+        self.critical = critical;
+        self
+    }
 }
 
 /// Configuration for spawning a [`HermesPort`].
@@ -72,6 +105,12 @@ pub struct HermesPortConfig {
     pub delivery_policy: DeliveryPolicy,
     /// Whether to attempt LZ4 compression on outbound payloads by default.
     pub compress_by_default: bool,
+    /// Outbound queue scheduling policy (FIFO vs. AoIS freshness-first latest-wins).
+    pub queue_policy: OutboundQueuePolicy,
+    /// Optional ISFR Prefix UEP-FEC configuration protecting leading fragments of large tensors.
+    pub fec_config: Option<FecConfig>,
+    /// Optional interval for encrypted in-band link telemetry probes (default `Some(250ms)`).
+    pub telemetry_interval: Option<Duration>,
 }
 
 impl HermesPortConfig {
@@ -88,6 +127,9 @@ impl HermesPortConfig {
             max_fragment_payload: DEFAULT_MAX_FRAGMENT_PAYLOAD,
             delivery_policy: DeliveryPolicy::default(),
             compress_by_default: false,
+            queue_policy: OutboundQueuePolicy::default(),
+            fec_config: None,
+            telemetry_interval: Some(Duration::from_millis(250)),
         }
     }
 
@@ -142,6 +184,24 @@ impl HermesPortConfig {
         self.compress_by_default = enabled;
         self
     }
+
+    /// Configures the outbound scheduling policy (`Fifo` vs. `FreshnessLatestPerTask`).
+    pub fn with_queue_policy(mut self, policy: OutboundQueuePolicy) -> Self {
+        self.queue_policy = policy;
+        self
+    }
+
+    /// Enables or disables ISFR Prefix UEP-FEC for fragmented messages.
+    pub fn with_fec(mut self, fec: Option<FecConfig>) -> Self {
+        self.fec_config = fec;
+        self
+    }
+
+    /// Sets the encrypted link telemetry probe interval (`None` disables periodic probes).
+    pub fn with_telemetry_interval(mut self, interval: Option<Duration>) -> Self {
+        self.telemetry_interval = interval;
+        self
+    }
 }
 
 /// Atomic telemetry counters maintained internally by [`HermesPort`].
@@ -154,11 +214,14 @@ pub(super) struct HermesPortStats {
     pub(super) packets_dropped_malformed: AtomicU64,
     pub(super) handshakes_completed: AtomicU64,
     pub(super) partial_packets_delivered: AtomicU64,
+    pub(super) packets_superseded_stale: AtomicU64,
+    pub(super) fec_fragments_recovered: AtomicU64,
     pub(super) active_peers: AtomicU64,
 }
 
 /// Immutable snapshot of [`HermesPort`] runtime and security telemetry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct HermesPortStatsSnapshot {
     /// Total semantic messages encrypted and transmitted across all peers.
     pub packets_sent: u64,
@@ -174,6 +237,10 @@ pub struct HermesPortStatsSnapshot {
     pub handshakes_completed: u64,
     /// Fragmented `LatentTensor` messages delivered via ISFR prefix-partial delivery.
     pub partial_packets_delivered: u64,
+    /// Queued non-critical outbound messages superseded by fresher updates under AoIS scheduling.
+    pub packets_superseded_stale: u64,
+    /// Missing leading prefix fragments reconstructed zero-RTT via Prefix UEP-FEC.
+    pub fec_fragments_recovered: u64,
     /// Number of currently established authenticated peer sessions.
     pub active_peers: u64,
 }
@@ -188,11 +255,14 @@ impl HermesPortStats {
             packets_dropped_malformed: self.packets_dropped_malformed.load(Ordering::Relaxed),
             handshakes_completed: self.handshakes_completed.load(Ordering::Relaxed),
             partial_packets_delivered: self.partial_packets_delivered.load(Ordering::Relaxed),
+            packets_superseded_stale: self.packets_superseded_stale.load(Ordering::Relaxed),
+            fec_fragments_recovered: self.fec_fragments_recovered.load(Ordering::Relaxed),
             active_peers: self.active_peers.load(Ordering::Relaxed),
         }
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum SendTarget {
     Broadcast,
     Peer([u8; 32]),
@@ -234,6 +304,7 @@ pub struct HermesSender {
     cmd_tx: mpsc::Sender<RuntimeCommand>,
     ready_count_rx: watch::Receiver<usize>,
     peer_list: Arc<RwLock<Vec<PeerInfo>>>,
+    link_metrics: Arc<RwLock<Vec<LinkMetrics>>>,
     stats: Arc<HermesPortStats>,
 }
 
@@ -329,6 +400,22 @@ impl HermesSender {
     /// Returns a snapshot of runtime packet and security interception counters.
     pub fn stats(&self) -> HermesPortStatsSnapshot {
         self.stats.snapshot()
+    }
+
+    /// Returns real-time per-peer network telemetry snapshots (EWMA RTT, jitter, loss rate, backlog).
+    pub fn link_metrics(&self) -> Vec<LinkMetrics> {
+        self.link_metrics
+            .read()
+            .map(|guard| guard.clone())
+            .unwrap_or_default()
+    }
+
+    /// Computes actionable Semantic Adaptive Bitrate (ABR) advice for each connected peer.
+    pub fn link_advice(&self) -> Vec<LinkAdvice> {
+        self.link_metrics()
+            .into_iter()
+            .map(compute_link_advice)
+            .collect()
     }
 
     /// Broadcasts a continuous latent tensor to all connected peers using default send options.
@@ -507,6 +594,7 @@ impl HermesPort {
         let (inbound_tx, inbound_rx) = mpsc::channel(capacity);
         let (ready_count_tx, ready_count_rx) = watch::channel(0usize);
         let peer_list = Arc::new(RwLock::new(Vec::new()));
+        let link_metrics = Arc::new(RwLock::new(Vec::new()));
         let stats = Arc::new(HermesPortStats::default());
 
         let driver = PortDriver::new(
@@ -517,6 +605,7 @@ impl HermesPort {
             inbound_tx,
             ready_count_tx,
             Arc::clone(&peer_list),
+            Arc::clone(&link_metrics),
             Arc::clone(&stats),
         );
         let driver_handle = tokio::spawn(driver.run());
@@ -529,6 +618,7 @@ impl HermesPort {
             cmd_tx,
             ready_count_rx,
             peer_list,
+            link_metrics,
             stats,
         };
 
@@ -607,6 +697,16 @@ impl HermesPort {
     /// Returns a snapshot of runtime packet and security interception counters.
     pub fn stats(&self) -> HermesPortStatsSnapshot {
         self.sender.stats()
+    }
+
+    /// Returns real-time per-peer network telemetry snapshots (EWMA RTT, jitter, loss rate, backlog).
+    pub fn link_metrics(&self) -> Vec<LinkMetrics> {
+        self.sender.link_metrics()
+    }
+
+    /// Computes actionable Semantic Adaptive Bitrate (ABR) advice for each connected peer.
+    pub fn link_advice(&self) -> Vec<LinkAdvice> {
+        self.sender.link_advice()
     }
 
     /// Enqueues a continuous latent tensor for AEAD-encrypted transmission to connected peers.

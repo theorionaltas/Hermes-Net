@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "hermes-net"
-version = "0.2.0"
+version = "0.3.0"
 description = "A lightweight, hot-pluggable semantic networking stack in Rust for distributed multi-agent systems and edge intelligence."
 requires-python = ">=3.9"
 dependencies = ["numpy>=1.21"]

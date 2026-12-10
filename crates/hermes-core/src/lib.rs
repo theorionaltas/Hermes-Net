@@ -6,11 +6,16 @@
 //! - [`packet`]: Compact big-endian [`PacketHeader`] (56-byte AAD), dynamic [`SemanticPayload`]
 //!   (`LatentTensor`, `DiscreteTokens`, `RawBytes`), and LZ4-capable [`SemanticPacket`] seal/open
 //!   routines with a `16 MiB` post-AEAD decompression cap.
-//! - [`quantize`]: Pure-Rust `FP32 <-> FP16` (2× bandwidth reduction) and symmetric per-tensor
-//!   `FP32 <-> QINT8` (~4× bandwidth reduction) tensor codecs.
-//! - [`fragment`]: MTU-safe semantic fragmentation and ISFR-inspired prefix-ordered partial
-//!   delivery ([`DeliveryPolicy::PrefixPartial`]) for resilient latent tensor streaming over lossy
-//!   UDP links.
+//! - [`quantize`]: Pure-Rust `FP32 <-> FP16` (2× bandwidth reduction), symmetric per-tensor
+//!   `FP32 <-> QINT8` (~4× bandwidth reduction), and ISFR prefix truncation codecs.
+//! - [`fec`]: Pure-Rust GF(2⁸) Systematic Cauchy Reed-Solomon Prefix UEP-FEC protecting leading
+//!   semantic fragments without external dependencies.
+//! - [`fragment`]: MTU-safe semantic fragmentation, FEC erasure recovery, and ISFR-inspired
+//!   prefix-ordered partial delivery ([`DeliveryPolicy::PrefixPartial`]).
+//! - [`aois`]: Age of Incorrect Semantics (AoIS) cosine-drift + Lyapunov virtual-queue gating
+//!   ([`SemanticGate`]) and freshness-first outbound scheduling ([`OutboundQueuePolicy`]).
+//! - [`telemetry`]: Encrypted cross-layer link telemetry (`FLAG_TELEMETRY`) exposing EWMA RTT,
+//!   jitter, loss rate, and Semantic ABR recommendations ([`LinkMetrics`], [`LinkAdvice`]).
 //! - [`port`]: Black-box multi-peer [`HermesPort`] and cloneable [`HermesSender`] encapsulating
 //!   Ed25519+X25519 handshakes, per-peer AEAD keys & replay windows, and task-domain Pub/Sub.
 //!
@@ -54,27 +59,43 @@
 
 #![warn(missing_docs)]
 
+pub mod aois;
 pub mod error;
+pub mod fec;
 pub mod fragment;
 pub mod packet;
 pub mod port;
 pub mod quantize;
+pub mod telemetry;
 
+pub use aois::{
+    cosine_similarity_f32, GateDecision, OutboundQueuePolicy, SemanticGate, SemanticGateConfig,
+};
 pub use error::{HermesError, HermesResult};
+pub use fec::{
+    generate_prefix_fec_shards, rs_encode_parity, rs_recover_data, FecConfig, FecParityHeader,
+    FEC_PARITY_HEADER_LEN, MAX_RS_SHARDS,
+};
 pub use fragment::{
     split_payload_into_fragments, DeliveryPolicy, FragmentHeader, ReassembledPacket,
     ReassemblyBuffer, DEFAULT_MAX_FRAGMENT_PAYLOAD, FRAGMENT_HEADER_LEN,
     MAX_FRAGMENTS_PER_MESSAGE,
 };
 pub use packet::{
-    PacketHeader, SemanticPacket, SemanticPayload, CURRENT_VERSION, DTYPE_FP16, DTYPE_FP32,
-    DTYPE_INT8, DTYPE_QINT8_SYM, FLAG_COMPRESSED, FLAG_CRITICAL_CONTROL, FLAG_FRAGMENTED,
-    FLAG_HANDSHAKE, HERMES_MAGIC, MAX_DECOMPRESSED_PAYLOAD_LEN, PACKET_HEADER_SIZE,
+    PacketHeader, SemanticPacket, SemanticPayload, CURRENT_VERSION, DTYPE_FP16, DTYPE_FP16_PREFIX,
+    DTYPE_FP32, DTYPE_FP32_PREFIX, DTYPE_INT8, DTYPE_QINT8_SYM, FLAG_COMPRESSED,
+    FLAG_CRITICAL_CONTROL, FLAG_FEC_PARITY, FLAG_FRAGMENTED, FLAG_HANDSHAKE, FLAG_TELEMETRY,
+    HERMES_MAGIC, MAX_DECOMPRESSED_PAYLOAD_LEN, PACKET_HEADER_SIZE,
 };
 pub use port::{
     HermesPort, HermesPortConfig, HermesPortStatsSnapshot, HermesSender, PeerInfo, SendOptions,
 };
 pub use quantize::{
-    dequantize_fp16_to_fp32, dequantize_qint8_to_fp32, quantize_fp32_to_fp16,
-    quantize_fp32_to_qint8, QINT8_SCALE_HEADER_LEN,
+    dequantize_fp16_to_fp32, dequantize_qint8_to_fp32, expand_prefix_fp16_to_fp32,
+    expand_prefix_fp32, quantize_fp32_to_fp16, quantize_fp32_to_qint8, truncate_prefix_fp16,
+    truncate_prefix_fp32, QINT8_SCALE_HEADER_LEN,
+};
+pub use telemetry::{
+    compute_link_advice, LinkAdvice, LinkMetrics, RecommendedQuantize, TelemetryFrame,
+    TELEMETRY_FRAME_LEN,
 };

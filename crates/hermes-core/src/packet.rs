@@ -21,6 +21,10 @@ pub const FLAG_CRITICAL_CONTROL: u8 = 1 << 1;
 pub const FLAG_HANDSHAKE: u8 = 1 << 2;
 /// Control flag bit 3: fragmented semantic message carrying a 16-byte `FragmentHeader`.
 pub const FLAG_FRAGMENTED: u8 = 1 << 3;
+/// Control flag bit 4: AEAD-encrypted systematic Reed-Solomon FEC parity shard.
+pub const FLAG_FEC_PARITY: u8 = 1 << 4;
+/// Control flag bit 5: AEAD-encrypted cross-layer link telemetry probe/echo frame.
+pub const FLAG_TELEMETRY: u8 = 1 << 5;
 
 /// Tensor data type: 32-bit IEEE 754 floating point (`FP32`).
 pub const DTYPE_FP32: u8 = 0;
@@ -30,6 +34,10 @@ pub const DTYPE_FP16: u8 = 1;
 pub const DTYPE_INT8: u8 = 2;
 /// Tensor data type: symmetric per-tensor quantized INT8 (`4B LE f32 scale || N i8`).
 pub const DTYPE_QINT8_SYM: u8 = 3;
+/// Tensor data type: ISFR prefix-truncated FP32 (receiver zero-fills missing tail up to `dims`).
+pub const DTYPE_FP32_PREFIX: u8 = 4;
+/// Tensor data type: ISFR prefix-truncated FP16 (receiver dequantizes & zero-fills tail up to `dims`).
+pub const DTYPE_FP16_PREFIX: u8 = 5;
 
 /// Upper bound on decompressed payload size (16 MiB) to prevent decompression-bomb DoS.
 pub const MAX_DECOMPRESSED_PAYLOAD_LEN: usize = 16 * 1024 * 1024;
@@ -46,7 +54,8 @@ pub struct PacketHeader {
     pub magic: u16,
     /// Wire protocol version (`1`).
     pub version: u8,
-    /// Control bitmask (`FLAG_COMPRESSED`, `FLAG_CRITICAL_CONTROL`, `FLAG_HANDSHAKE`, `FLAG_FRAGMENTED`).
+    /// Control bitmask (`FLAG_COMPRESSED`, `FLAG_CRITICAL_CONTROL`, `FLAG_HANDSHAKE`,
+    /// `FLAG_FRAGMENTED`, `FLAG_FEC_PARITY`, `FLAG_TELEMETRY`).
     pub flags: u8,
     /// Semantic task domain identifier used for routing and Pub/Sub filtering.
     pub task_id: u32,
@@ -148,6 +157,18 @@ impl PacketHeader {
     pub fn is_fragmented(&self) -> bool {
         (self.flags & FLAG_FRAGMENTED) != 0
     }
+
+    /// Returns `true` if the FEC parity flag (bit 4) is set.
+    #[inline]
+    pub fn is_fec_parity(&self) -> bool {
+        (self.flags & FLAG_FEC_PARITY) != 0
+    }
+
+    /// Returns `true` if the cross-layer telemetry flag (bit 5) is set.
+    #[inline]
+    pub fn is_telemetry(&self) -> bool {
+        (self.flags & FLAG_TELEMETRY) != 0
+    }
 }
 
 /// Dynamic semantic payload carried inside a [`SemanticPacket`].
@@ -157,7 +178,8 @@ pub enum SemanticPayload {
     LatentTensor {
         /// Packed tensor shape (1–4 axes; unused trailing axes are `0`).
         dims: [u16; 4],
-        /// Element representation code (`DTYPE_FP32`, `DTYPE_FP16`, `DTYPE_INT8`, or `DTYPE_QINT8_SYM`).
+        /// Element representation code (`DTYPE_FP32`, `DTYPE_FP16`, `DTYPE_INT8`, `DTYPE_QINT8_SYM`,
+        /// `DTYPE_FP32_PREFIX`, or `DTYPE_FP16_PREFIX`).
         dtype: u8,
         /// Contiguous little-endian tensor bytes (sliced zero-copy on decode).
         raw_bytes: Bytes,
@@ -172,8 +194,8 @@ impl SemanticPayload {
     /// Returns the element width in bytes for a valid dtype code.
     pub fn dtype_width(dtype: u8) -> HermesResult<usize> {
         match dtype {
-            DTYPE_FP32 => Ok(4),
-            DTYPE_FP16 => Ok(2),
+            DTYPE_FP32 | DTYPE_FP32_PREFIX => Ok(4),
+            DTYPE_FP16 | DTYPE_FP16_PREFIX => Ok(2),
             DTYPE_INT8 | DTYPE_QINT8_SYM => Ok(1),
             other => Err(HermesError::InvalidDtype(other)),
         }

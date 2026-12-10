@@ -9,7 +9,8 @@
 //! - [`transport`] (`hermes-transport`): Async [`transport::Transport`] trait, Tokio
 //!   [`transport::UdpTransport`], and configurable [`transport::LossyTransport`].
 //! - [`core`] (`hermes-core`): Dynamic [`core::SemanticPacket`] binary envelope, LZ4 compression,
-//!   `FP16`/`QINT8` quantization, ISFR-inspired prefix-partial fragmentation, and the black-box
+//!   `FP16`/`QINT8`/prefix-truncation codecs, pure-Rust GF(2⁸) Prefix UEP-FEC, AoIS freshness
+//!   scheduling & semantic gating, encrypted cross-layer link telemetry, and the black-box
 //!   multi-peer [`core::HermesPort`] runtime.
 //!
 //! # Quick Start

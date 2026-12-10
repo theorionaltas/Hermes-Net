@@ -8,7 +8,7 @@ repository.workspace = true
 homepage.workspace = true
 keywords.workspace = true
 categories.workspace = true
-description = "Core dynamic semantic packet envelope, error types, and HermesPort runtime for Hermes-Net."
+description = "Semantic packet envelope, quantization, Prefix UEP-FEC, AoIS gating, link telemetry, and HermesPort runtime for Hermes-Net."
 
 [dependencies]
 bytes.workspace = true

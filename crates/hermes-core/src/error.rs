@@ -6,6 +6,7 @@ use thiserror::Error;
 
 /// Unified error type across the Hermes-Net core runtime.
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum HermesError {
     /// Magic header mismatch (expected `0x484E` / ASCII `"HN"`).
     #[error("invalid packet magic: expected 0x{expected:04X}, got 0x{actual:04X}")]
@@ -33,9 +34,13 @@ pub enum HermesError {
     #[error("invalid payload tag: {0}")]
     InvalidPayloadTag(u8),
 
-    /// Unknown tensor dtype code (must be `0`=FP32, `1`=FP16, `2`=INT8, `3`=QINT8_SYM).
+    /// Unknown tensor dtype code (`0`=FP32, `1`=FP16, `2`=INT8, `3`=QINT8_SYM, `4`=FP32_PREFIX, `5`=FP16_PREFIX).
     #[error("invalid tensor dtype: {0}")]
     InvalidDtype(u8),
+
+    /// Forward Error Correction (FEC) encoding or erasure-recovery failure.
+    #[error("fec error: {0}")]
+    FecError(String),
 
     /// Malformed packet structure, length mismatch, or safety-cap violation.
     #[error("malformed packet: {0}")]

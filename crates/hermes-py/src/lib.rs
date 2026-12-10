@@ -5,11 +5,12 @@
 
 mod conversion;
 
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use hermes_core::{
-    DeliveryPolicy, HermesError, HermesPort, HermesPortConfig, HermesSender, SendOptions,
+    DeliveryPolicy, FecConfig, HermesError, HermesPort, HermesPortConfig, HermesSender,
+    OutboundQueuePolicy, SemanticGate, SemanticGateConfig, SendOptions,
     DEFAULT_MAX_FRAGMENT_PAYLOAD,
 };
 use hermes_transport::UdpTransport;
@@ -17,7 +18,7 @@ use pyo3::exceptions::{PyRuntimeError, PyTimeoutError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
 
-use crate::conversion::{payload_to_py, py_tensor_to_latent};
+use crate::conversion::{payload_to_py, py_tensor_to_f32_vec, py_tensor_to_latent};
 
 /// Process-wide shared Tokio runtime so creating dozens of `PyHermesPort` agents in a single
 /// Python MARL process reuses one lightweight thread pool instead of spawning 2N OS threads.
@@ -82,7 +83,11 @@ impl PyHermesPort {
         compress=false,
         partial_delivery_ratio=None,
         assembly_timeout_ms=200,
-        max_fragment_payload=DEFAULT_MAX_FRAGMENT_PAYLOAD
+        max_fragment_payload=DEFAULT_MAX_FRAGMENT_PAYLOAD,
+        freshness_queue=false,
+        fec_prefix_ratio=None,
+        fec_parity_ratio=0.5,
+        telemetry_interval_ms=Some(250)
     ))]
     #[allow(clippy::too_many_arguments)]
     pub fn new(
@@ -95,12 +100,26 @@ impl PyHermesPort {
         partial_delivery_ratio: Option<f32>,
         assembly_timeout_ms: u64,
         max_fragment_payload: usize,
+        freshness_queue: bool,
+        fec_prefix_ratio: Option<f32>,
+        fec_parity_ratio: f32,
+        telemetry_interval_ms: Option<u64>,
     ) -> PyResult<Self> {
         let rt = shared_runtime()?;
 
         let mut config = HermesPortConfig::new(task_id)
             .with_compression(compress)
-            .with_max_fragment_payload(max_fragment_payload);
+            .with_max_fragment_payload(max_fragment_payload)
+            .with_queue_policy(if freshness_queue {
+                OutboundQueuePolicy::FreshnessLatestPerTask
+            } else {
+                OutboundQueuePolicy::Fifo
+            })
+            .with_telemetry_interval(telemetry_interval_ms.map(Duration::from_millis));
+
+        if let Some(prefix_ratio) = fec_prefix_ratio {
+            config = config.with_fec(Some(FecConfig::new(prefix_ratio, fec_parity_ratio)));
+        }
 
         if let Some(peer) = peer_addr {
             config = config.with_peer_addr(peer);
@@ -240,6 +259,7 @@ impl PyHermesPort {
     ///
     /// Supports optional targeted unicast (`peer_node_id`), task domain override (`task_id`),
     /// LZ4 compression (`compress=True`), online quantization (`quantize="fp16" | "int8"`),
+    /// ISFR prefix truncation (`prefix_ratio=0.5`), Semantic ABR (`auto_adapt=True`),
     /// and critical control framing (`critical=True`).
     #[pyo3(signature = (
         tensor,
@@ -247,7 +267,9 @@ impl PyHermesPort {
         compress=None,
         quantize=None,
         critical=false,
-        peer_node_id=None
+        peer_node_id=None,
+        prefix_ratio=None,
+        auto_adapt=false
     ))]
     #[allow(clippy::too_many_arguments)]
     pub fn send_tensor(
@@ -259,17 +281,44 @@ impl PyHermesPort {
         quantize: Option<&str>,
         critical: bool,
         peer_node_id: Option<Vec<u8>>,
+        prefix_ratio: Option<f32>,
+        auto_adapt: bool,
     ) -> PyResult<()> {
         let rt = shared_runtime()?;
-        let (dims, dtype, raw_bytes) = py_tensor_to_latent(tensor, quantize)?;
+        let target_node = match peer_node_id {
+            Some(bytes) => Some(parse_node_id(&bytes)?),
+            None => None,
+        };
+
+        let mut effective_quantize = quantize;
+        let mut effective_prefix = prefix_ratio;
+        if auto_adapt && !critical {
+            let advices = self.sender.link_advice();
+            let chosen = match target_node {
+                Some(id) => advices.into_iter().find(|a| a.peer_node_id == id),
+                None => advices.into_iter().max_by(|a, b| {
+                    a.metrics
+                        .loss_rate
+                        .total_cmp(&b.metrics.loss_rate)
+                        .then_with(|| a.metrics.srtt_ms.total_cmp(&b.metrics.srtt_ms))
+                }),
+            };
+            if let Some(advice) = chosen {
+                if effective_quantize.is_none() {
+                    effective_quantize = Some(advice.quantize.as_str());
+                }
+                if effective_prefix.is_none() && advice.prefix_ratio < 1.0 {
+                    effective_prefix = Some(advice.prefix_ratio);
+                }
+            }
+        }
+
+        let (dims, dtype, raw_bytes) =
+            py_tensor_to_latent(tensor, effective_quantize, effective_prefix)?;
         let options = SendOptions {
             task_id,
             compress: compress.unwrap_or(self.compress_by_default),
             critical,
-        };
-        let target_node = match peer_node_id {
-            Some(bytes) => Some(parse_node_id(&bytes)?),
-            None => None,
         };
         let sender = self.sender.clone();
         py.allow_threads(|| {
@@ -349,6 +398,41 @@ impl PyHermesPort {
         payload_to_py(py, packet.payload)
     }
 
+    /// Returns a list of per-peer real-time network telemetry dicts (EWMA RTT, jitter, loss, backlog).
+    pub fn link_metrics<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        let list = PyList::empty_bound(py);
+        for m in self.sender.link_metrics() {
+            let d = PyDict::new_bound(py);
+            d.set_item("peer_node_id", m.peer_node_id.to_vec())?;
+            d.set_item("srtt_ms", m.srtt_ms)?;
+            d.set_item("jitter_ms", m.jitter_ms)?;
+            d.set_item("loss_rate", m.loss_rate)?;
+            d.set_item("outbound_backlog", m.outbound_backlog)?;
+            d.set_item("samples", m.samples)?;
+            list.append(d)?;
+        }
+        Ok(list)
+    }
+
+    /// Returns a list of actionable Semantic Adaptive Bitrate (ABR) advice dicts per peer.
+    pub fn link_advice<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        let list = PyList::empty_bound(py);
+        for a in self.sender.link_advice() {
+            let d = PyDict::new_bound(py);
+            d.set_item("peer_node_id", a.peer_node_id.to_vec())?;
+            d.set_item("quantize", a.quantize.as_str())?;
+            d.set_item("prefix_ratio", a.prefix_ratio)?;
+            d.set_item("fec_parity_ratio", a.fec_parity_ratio)?;
+            d.set_item("srtt_ms", a.metrics.srtt_ms)?;
+            d.set_item("jitter_ms", a.metrics.jitter_ms)?;
+            d.set_item("loss_rate", a.metrics.loss_rate)?;
+            d.set_item("outbound_backlog", a.metrics.outbound_backlog)?;
+            d.set_item("samples", a.metrics.samples)?;
+            list.append(d)?;
+        }
+        Ok(list)
+    }
+
     /// Returns a dictionary of packet throughput, active peers, and security drop counters.
     pub fn stats<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let snap = self.sender.stats();
@@ -360,13 +444,85 @@ impl PyHermesPort {
         dict.set_item("packets_dropped_malformed", snap.packets_dropped_malformed)?;
         dict.set_item("handshakes_completed", snap.handshakes_completed)?;
         dict.set_item("partial_packets_delivered", snap.partial_packets_delivered)?;
+        dict.set_item("packets_superseded_stale", snap.packets_superseded_stale)?;
+        dict.set_item("fec_fragments_recovered", snap.fec_fragments_recovered)?;
         dict.set_item("active_peers", snap.active_peers)?;
         Ok(dict)
+    }
+}
+
+/// AoIS event-triggered semantic transmission gate combining cosine drift with a Lyapunov
+/// virtual-queue bandwidth budgeter.
+#[pyclass(name = "PySemanticGate")]
+pub struct PySemanticGate {
+    inner: Mutex<SemanticGate>,
+}
+
+#[pymethods]
+impl PySemanticGate {
+    /// Creates a new `PySemanticGate` with configurable aging, threshold, and byte budget.
+    #[new]
+    #[pyo3(signature = (
+        budget_bytes_per_sec=64000.0,
+        aging_rate=1.0,
+        min_aois_threshold=0.05,
+        lyapunov_v=0.5,
+        max_silence_ms=2000
+    ))]
+    pub fn new(
+        budget_bytes_per_sec: f64,
+        aging_rate: f32,
+        min_aois_threshold: f32,
+        lyapunov_v: f64,
+        max_silence_ms: u64,
+    ) -> Self {
+        let cfg = SemanticGateConfig::with_budget(budget_bytes_per_sec)
+            .with_aging_rate(aging_rate)
+            .with_min_aois_threshold(min_aois_threshold)
+            .with_lyapunov_v(lyapunov_v)
+            .with_max_silence(Duration::from_millis(max_silence_ms));
+        Self {
+            inner: Mutex::new(SemanticGate::new(cfg)),
+        }
+    }
+
+    /// Evaluates whether `tensor` should be transmitted now and returns a decision dict.
+    #[pyo3(signature = (tensor, cost_bytes=None))]
+    pub fn evaluate<'py>(
+        &self,
+        py: Python<'py>,
+        tensor: &Bound<'_, PyAny>,
+        cost_bytes: Option<usize>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let vec = py_tensor_to_f32_vec(tensor)?;
+        let cost = cost_bytes.unwrap_or_else(|| vec.len() * 4);
+        let decision = self
+            .inner
+            .lock()
+            .map_err(|_| PyRuntimeError::new_err("SemanticGate lock poisoned"))?
+            .evaluate(&vec, cost);
+
+        let d = PyDict::new_bound(py);
+        d.set_item("should_send", decision.should_send)?;
+        d.set_item("aois_score", decision.aois_score)?;
+        d.set_item("cosine_similarity", decision.cosine_similarity)?;
+        d.set_item("virtual_queue_bytes", decision.virtual_queue_bytes)?;
+        Ok(d)
+    }
+
+    /// Resets the gate's last-sent latent vector and drains its Lyapunov virtual queue.
+    pub fn reset(&self) -> PyResult<()> {
+        self.inner
+            .lock()
+            .map_err(|_| PyRuntimeError::new_err("SemanticGate lock poisoned"))?
+            .reset();
+        Ok(())
     }
 }
 
 #[pymodule]
 fn hermes_net(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyHermesPort>()?;
+    m.add_class::<PySemanticGate>()?;
     Ok(())
 }
